@@ -5,7 +5,7 @@ import {
   parseCsv, parseHours, periodFromSheetName, recentPeriods, slugFromName, startOfDay, stripTrailingTime,
   summarizeSales, addDays, assignLanes, timelineRange, departmentsForLabel, formatClock, mergeShiftBlocks, parseDateKey,
   summarizeShifts, salesByPerson, salesByWeek, buildWorkerLookup, weekStartKey, fetchAllRows
-} from "./logic.mjs?v=143";
+} from "./logic.mjs?v=144";
 
 const STORAGE_KEY = "brigadnici-dashboard-v1";
 const VIEW_KEY = "brigadnici-dashboard-view";
@@ -41,7 +41,7 @@ const salesDrafts = new Map();
 const salesDayOpen = new Map();
 let visibleTeamPeople = [];
 const nextShiftsByPerson = new Map();
-// Rozpis směn z databáze (plní ho serverová synchronizace každých 5 minut).
+// Rozpis směn z databáze (plní ho serverová synchronizace každou minutu a po úpravě tabulky).
 let shiftRows = [];
 let currentMainView = "team";
 let selectedShiftDay = startOfDay(new Date());
@@ -55,6 +55,12 @@ const MAIN_VIEW_KEY = "brigadnici-main-view";
 let lastSyncRun = null;
 const SHIFT_WINDOW_PAST_MONTHS = 3;
 const SHIFT_WINDOW_FUTURE_DAYS = 45;
+// Rozpis dopředu: celý příští měsíc (plánuje se dopředu), nejméně ale +45 dní.
+const shiftWindowEnd = today => {
+  const endOfNextMonth = new Date(today.getFullYear(), today.getMonth() + 2, 0);
+  const minimum = addDays(today, SHIFT_WINDOW_FUTURE_DAYS);
+  return endOfNextMonth > minimum ? endOfNextMonth : minimum;
+};
 const AUTO_REFRESH_MS = 2 * 60 * 1000;
 let currentView = localStorage.getItem(VIEW_KEY) === "table" ? "table" : "cards";
 let currentSort = loadSavedSort();
@@ -1094,7 +1100,7 @@ async function loadRemoteState() {
     fetchAllRows(() => supabaseClient.from("shifts")
       .select("shift_date, start_minutes, end_minutes, department, column_index, raw_name, worker_id, is_free")
       .gte("shift_date", dateKey(shiftWindowStart(today)))
-      .lte("shift_date", dateKey(addDays(today, SHIFT_WINDOW_FUTURE_DAYS)))
+      .lte("shift_date", dateKey(shiftWindowEnd(today)))
       .order("shift_date").order("start_minutes").order("id")),
     supabaseClient.from("sheets_sync_runs").select("status, sheet_name, finished_at, planned_hours, details")
       .eq("status", "success").order("finished_at", { ascending: false }).limit(1).maybeSingle()
@@ -1223,7 +1229,7 @@ function findActiveWorker(name) {
 }
 
 // Data z Google Sheets stahuje a zapisuje serverová funkce sync-google-sheets
-// (pg_cron každých 5 minut). Tlačítko ji jen spustí hned a pak načte výsledek.
+// (pg_cron každou minutu, skript v Google tabulce po úpravě). Tlačítko ji jen spustí hned a pak načte výsledek.
 async function syncGoogleSheets() {
   const button = elements.googleSheetsButton;
   button.disabled = true;
@@ -1274,9 +1280,32 @@ function autoRefresh() {
   refreshRunning = true;
   void refreshData().catch(() => {}).finally(() => { refreshRunning = false; });
 }
+// Hlídání změn z Google tabulky: každých 15 s se zeptá na poslední běh
+// synchronizace, který něco změnil (jeden malý dotaz). Je-li novější, než
+// co stránka zobrazuje, data se hned obnoví – nebo hned, jakmile to půjde.
+const SYNC_WATCH_MS = 15_000;
+let syncWatchTimer = null;
+let seenChangeId = null;
+let pendingSheetChange = false;
+async function watchSheetChanges() {
+  if (document.hidden || !supabaseClient) return;
+  const { data, error } = await supabaseClient.from("sheets_sync_runs").select("id")
+    .eq("status", "success").eq("data_changed", true).order("id", { ascending: false }).limit(1).maybeSingle();
+  if (error || !data) return;
+  if (seenChangeId === null) { seenChangeId = data.id; return; }
+  if (data.id !== seenChangeId) pendingSheetChange = true;
+  if (pendingSheetChange && canAutoRefresh()) {
+    seenChangeId = data.id;
+    pendingSheetChange = false;
+    autoRefresh();
+  }
+}
 function scheduleAutoRefresh() {
   clearInterval(refreshTimer);
   refreshTimer = setInterval(autoRefresh, AUTO_REFRESH_MS);
+  clearInterval(syncWatchTimer);
+  syncWatchTimer = setInterval(() => { void watchSheetChanges().catch(() => {}); }, SYNC_WATCH_MS);
+  void watchSheetChanges().catch(() => {});
 }
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && Date.now() - lastDataLoadAt > 60000) autoRefresh();
@@ -1904,7 +1933,7 @@ function comparePeople(a, b, key) {
 function renderSyncStatus() {
   if (!state.lastImport) {
     elements.syncStatusTitle.textContent = "Docházka není načtená";
-    elements.syncStatusMeta.textContent = "Server ji načítá automaticky každých 5 minut";
+    elements.syncStatusMeta.textContent = "Server ji kontroluje každou minutu a hned po úpravě tabulky";
     return;
   }
   const imported = new Date(state.lastImport);
@@ -1914,7 +1943,7 @@ function renderSyncStatus() {
   const stale = minutes > 30;
   elements.syncStatusTitle.textContent = stale ? "Data mohou být zastaralá" : "Docházka synchronizována";
   elements.syncStatusTitle.classList.toggle("is-stale", stale);
-  elements.syncStatusMeta.textContent = minutes < 1 ? "Právě teď · automaticky každých 5 minut" : `${day} v ${time} · automaticky každých 5 minut`;
+  elements.syncStatusMeta.textContent = minutes < 1 ? "Právě teď · hlídá se každou minutu" : `${day} v ${time} · hlídá se každou minutu`;
 }
 
 function renderPeopleTable(people) {
@@ -2001,12 +2030,16 @@ function teamPeriodLabel(period, locative = false) {
 
 function syncTeamPeriodOptions() {
   const current = firstDayOfMonth(new Date());
-  const periods = [...new Set([current, ...attendanceByPeriod.keys()])].filter(period => period <= current).sort().reverse();
+  const today = new Date();
+  const next = firstDayOfMonth(new Date(today.getFullYear(), today.getMonth() + 1, 1));
+  // Příští měsíc je v nabídce, jakmile má v Google tabulce rozpis.
+  const periods = [...new Set([current, ...attendanceByPeriod.keys()])].filter(period => period <= next).sort().reverse();
   if (!periods.includes(teamPeriod)) teamPeriod = current;
   const select = elements.teamPeriodSelect;
   const signature = periods.join("|");
   if (select.dataset.signature !== signature) {
-    select.replaceChildren(...periods.map(period => new Option(period === current ? `${teamPeriodLabel(period)} · aktuální` : teamPeriodLabel(period), period)));
+    const label = period => period === current ? `${teamPeriodLabel(period)} · aktuální` : period === next ? `${teamPeriodLabel(period)} · plán` : teamPeriodLabel(period);
+    select.replaceChildren(...periods.map(period => new Option(label(period), period)));
     select.dataset.signature = signature;
   }
   select.value = teamPeriod;
@@ -2853,7 +2886,7 @@ function setShiftsMode(mode) {
 function setShiftMonth(step) {
   const today = startOfDay(new Date());
   const min = shiftWindowStart(today);
-  const max = addDays(today, SHIFT_WINDOW_FUTURE_DAYS);
+  const max = shiftWindowEnd(today);
   const next = new Date(selectedShiftMonth.getFullYear(), selectedShiftMonth.getMonth() + step, 1);
   if (next < new Date(min.getFullYear(), min.getMonth(), 1) || next > max) return;
   selectedShiftMonth = next;
@@ -2969,7 +3002,7 @@ function renderShiftsMonth() {
   const today = startOfDay(new Date());
   const minMonth = shiftWindowStart(today);
   elements.shiftsPrevDay.disabled = month <= minMonth;
-  elements.shiftsNextDay.disabled = new Date(year, month.getMonth() + 1, 1) > addDays(today, SHIFT_WINDOW_FUTURE_DAYS);
+  elements.shiftsNextDay.disabled = new Date(year, month.getMonth() + 1, 1) > shiftWindowEnd(today);
 
   const monthShifts = shiftRows.filter(shift => shift.date.startsWith(prefix));
   const blocks = mergeShiftBlocks(monthShifts);

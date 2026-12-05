@@ -1,11 +1,14 @@
-// Synchronizace Google Sheets → Supabase. Spouští ji pg_cron každých 5 minut
-// (hlavička x-sync-secret) a ručně tlačítko v aplikaci (bez tajemství, ale
-// nejvýš jednou za minutu).
+// Synchronizace Google Sheets → Supabase. Spouští ji pg_cron každou minutu
+// (hlavička x-sync-secret), skript v Google tabulce pár sekund po úpravě
+// a tlačítko v aplikaci (obojí bez tajemství, nejvýš jednou za 15 s).
+// Načítá i příští měsíc (např. Leden27 během prosince), aby šel plánovat.
+// Běh, který něco změnil, má data_changed = true – podle toho se otevřené
+// stránky hned obnoví.
 //
 // Zapisuje: hodiny za každý měsíc spočítané z rozpisu měsíčního listu
 // (attendance_totals; ruční souhrn „Jméno / Počet zapsaných hodin“ v tabulce
 // měl chybné rozsahy a chyběla v něm jména), rozpis směn od 1. dne měsíce před
-// třemi měsíci do +45 dní (shifts), prodejní reporty pro naplánované prodejní
+// třemi měsíci do konce příštího měsíce, nejméně +45 dní (shifts), prodejní reporty pro naplánované prodejní
 // směny (sales_days) a aktivní tým (workers.active) = seznam „Jméno“ v souhrnu
 // aktuálního měsíčního listu; neznámá jména z rozpisu dostanou neaktivní kartu.
 //
@@ -22,7 +25,7 @@ const SHEET_ID = "1mEke18XDi76U_92N_HifkWSFlrsrTWs962_yPWjuYDA";
 const EXPORT_URL = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/export?format=xlsx`;
 const WINDOW_PAST_MONTHS = 3;
 const WINDOW_FUTURE_DAYS = 45;
-const MANUAL_THROTTLE_MS = 60_000;
+const MANUAL_THROTTLE_MS = 15_000;
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-editor-name",
@@ -60,21 +63,25 @@ Deno.serve(async request => {
     if (dryRun) return json({ error: "Unauthorized" }, 401);
     const { data: last } = await supabase.from("sheets_sync_runs").select("started_at").order("started_at", { ascending: false }).limit(1).maybeSingle();
     if (last && Date.now() - new Date(last.started_at).getTime() < MANUAL_THROTTLE_MS) {
-      return json({ status: "skipped", reason: "recently_synced", lastStartedAt: last.started_at }, 200);
+      const retryAfter = Math.ceil((MANUAL_THROTTLE_MS - (Date.now() - new Date(last.started_at).getTime())) / 1000);
+      return json({ status: "skipped", reason: "recently_synced", lastStartedAt: last.started_at, retryAfter }, 200);
     }
   }
 
   const { data: locked, error: lockError } = await supabase.rpc("acquire_sheets_sync_lock");
   if (lockError) return json({ error: lockError.message }, 500);
-  if (!locked) return json({ status: "skipped", reason: "already_running" }, 202);
+  if (!locked) return json({ status: "skipped", reason: "already_running", retryAfter: 10 }, 202);
 
   let runId: number | null = null;
   try {
     const today = pragueToday();
     const todayKey = dateKey(today);
     const period = firstDayOfMonth(today);
+    // Příští měsíc se načítá celý (plánuje se dopředu), nejméně ale +45 dní.
+    const nextPeriod = firstDayOfMonth(new Date(today.getFullYear(), today.getMonth() + 1, 1));
+    const endOfNextMonth = new Date(today.getFullYear(), today.getMonth() + 2, 0);
     const from = new Date(today.getFullYear(), today.getMonth() - WINDOW_PAST_MONTHS, 1);
-    const to = addDays(today, WINDOW_FUTURE_DAYS);
+    const to = new Date(Math.max(addDays(today, WINDOW_FUTURE_DAYS).getTime(), endOfNextMonth.getTime()));
     if (!dryRun) {
       const { data: run, error } = await supabase.from("sheets_sync_runs").insert({ status: "running", period, started_at: new Date().toISOString() }).select("id").single();
       if (error) throw error;
@@ -162,7 +169,7 @@ Deno.serve(async request => {
     // nejsou v aktuálním seznamu. Bez jejich identit se starší hodiny dříve
     // zahazovaly jako nespárované. Archivní identity jsou vždy neaktivní.
     const monthSheets = workbook.SheetNames.map(name => ({ name, sheetPeriod: periodFromSheetName(name) }))
-      .filter(item => item.sheetPeriod && item.sheetPeriod <= period);
+      .filter(item => item.sheetPeriod && item.sheetPeriod <= nextPeriod);
     const historicalNames = new Map<string, string>();
     for (const { name, sheetPeriod } of monthSheets) {
       if (sheetPeriod === period) continue;
@@ -194,7 +201,7 @@ Deno.serve(async request => {
       }
     }
 
-    // Hodiny za každý měsíc až po aktuální, spočítané z rozpisu daného listu
+    // Hodiny za každý měsíc až po příští, spočítané z rozpisu daného listu
     // (zapisují se jen změněné hodnoty).
     const attendanceRows: { worker_id: string; period: string; hours: number; in_list: boolean; source_name: string; imported_at: string }[] = [];
     const attendance = new Map<string, number>();
@@ -246,7 +253,7 @@ Deno.serve(async request => {
     const monthPrefix = period.slice(0, 7);
     const freeHours = Math.round(shifts.filter(row => row.free && row.date.startsWith(monthPrefix)).reduce((sum, row) => sum + (row.end - row.start) / 60, 0) * 100) / 100;
     const unmatched = [...new Set(shifts.filter(row => !row.free && !row.workerId).map(row => row.name))].slice(0, 50);
-    // Rozpis se přepisuje jen při změně (jinak by se každých 5 minut
+    // Rozpis se přepisuje jen při změně (jinak by se každou minutu
     // zbytečně mazalo a znovu vkládalo ~3000 řádků).
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([dateKey(from), dateKey(to), shifts])));
     const shiftsHash = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
@@ -282,13 +289,15 @@ Deno.serve(async request => {
     }
 
     const totalHours = [...attendance.values()].reduce((sum, hours) => sum + hours, 0);
+    const dataChanged = !shiftsUnchanged || changed.length > 0 || staleRemoved > 0 || created.length > 0 || historicalCreated.length > 0
+      || listCreated.length > 0 || activated.length > 0 || deactivated.length > 0;
     const details = { historical_workers_created: historicalCreated.length, historical_worker_names_unmatched: dryRun ? [...historicalNames.values()] : [], team_list: listNames.length, team_list_applied: listApplied, team_created: listCreated, team_activated: activated, team_deactivated: deactivated, shifts_hash: shiftsHash, shifts_written: !shiftsUnchanged, months: monthsSynced, attendance_changed: changed.length, unknown_names: created, unmatched_shift_names: unmatched, shifts: shifts.length, free_hours: freeHours, sales_expected: expected.length, sales_stale_removed: staleRemoved };
     const result = { status: dryRun ? "dry_run" : "success", period, sheet: sheetName, seen: summary.length, changed: changed.filter(row => row.period === period).length, created: dryRun ? [...candidates.values()] : created, totalHours, plannedHours, ...details,
       sample: dryRun ? shifts.filter(row => row.date >= todayKey).slice(0, 15) : undefined };
     if (runId) {
       const { error } = await supabase.from("sheets_sync_runs").update({
         status: "success", sheet_name: sheetName, finished_at: new Date().toISOString(), workers_seen: summary.length,
-        workers_changed: changed.filter(row => row.period === period).length, workers_created: created.length, total_hours: totalHours, planned_hours: plannedHours, details
+        workers_changed: changed.filter(row => row.period === period).length, workers_created: created.length, total_hours: totalHours, planned_hours: plannedHours, details, data_changed: dataChanged
       }).eq("id", runId);
       if (error) throw error;
     }
