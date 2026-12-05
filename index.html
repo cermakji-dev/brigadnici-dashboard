@@ -4,14 +4,14 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="Přehled hodin, schopností a docházkové morálky brigádníků.">
-  <meta name="app-build" content="5.48.0">
+  <meta name="app-build" content="5.49.0">
   <title>Brigádníci</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <script>
     document.documentElement.dataset.theme = localStorage.getItem("brigadnici-theme") ||
       (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   </script>
-    <link rel="stylesheet" href="styles.css?v=143">
+    <link rel="stylesheet" href="styles.css?v=144">
 </head>
 <body class="is-loading">
 
@@ -92,13 +92,8 @@
     </section>
 
 
-    <section class="overview team-view-section" aria-labelledby="overviewHeading">
-      <div class="section-heading">
-        <div>
-          <p class="eyebrow">Sestava týmu</p>
-          <h2 id="overviewHeading">Přehled týmu</h2>
-          <p class="section-subtitle">Aktuální sestava podle vybraného měsíce</p>
-        </div>
+    <section class="overview team-view-section" aria-label="Přehled týmu">
+      <div class="section-heading is-actions-only">
         <div class="overview-actions">
           <label class="team-period"><span class="visually-hidden">Měsíc týmu</span>
             <select id="teamPeriodSelect" aria-label="Měsíc týmu"></select>
@@ -620,6 +615,6 @@
 
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.53.0"></script>
   <script src="config.js"></script>
-  <script type="module" src="app.js?v=143"></script>
+  <script type="module" src="app.js?v=144"></script>
 </body>
 </html>

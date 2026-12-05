@@ -27,7 +27,7 @@ Jednoduchý přehled brigádníků připravený pro GitHub Pages.
 
 ## Synchronizace s Google Sheets
 
-Data stahuje serverová funkce `supabase/functions/sync-google-sheets` každých 5 minut (pg_cron). Zapisuje docházku aktuálního měsíce, rozpis směn (2 měsíce zpět až 6 týdnů dopředu, tabulka `shifts`), očekávané prodejní reporty a karty pro nová jména. Aplikace data jen čte; tlačítko pro obnovení spustí funkci hned (nejvýš jednou za minutu).
+Data stahuje serverová funkce `supabase/functions/sync-google-sheets` každou minutu (pg_cron) a navíc pár sekund po každé úpravě tabulky, pokud je v ní nainstalovaný skript `google-apps-script/okamzita-synchronizace.gs` (návod je v hlavičce souboru). Načítá docházku po měsících až po příští měsíc, rozpis směn (3 měsíce zpět až do konce příštího měsíce, tabulka `shifts`), očekávané prodejní reporty a karty pro nová jména. Běh, který něco změnil, má `data_changed = true`; otevřená stránka se na to každých 15 s ptá a hned se obnoví. Ruční spuštění (tlačítko, skript) je omezené na jednou za 15 s.
 
 Nasazení funkce: `supabase functions deploy sync-google-sheets --no-verify-jwt`.
 

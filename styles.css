@@ -2333,3 +2333,6 @@ dialog .custom-select { position: relative; }
 .app-load-error span { color: var(--muted); }
 .app-load-error button { margin-left: auto; padding: 7px 12px; background: var(--surface-elevated); color: var(--text); border: 1px solid var(--border); border-radius: 9px; cursor: pointer; font: inherit; font-weight: 650; }
 body.is-loading .app-view-tabs, body.is-loading .header-actions { opacity: .45; pointer-events: none; }
+
+/* v144 – sekce týmu bez nadpisu, jen ovládání vpravo */
+.section-heading.is-actions-only { justify-content: flex-end; margin-bottom: 14px; }

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 
 const [html, app, styles] = await Promise.all([
   readFile(new URL("../index.html", import.meta.url), "utf8"),
@@ -254,4 +255,17 @@ test("měsíční kalendář nemá nadpis ani informační pruh o průměru lid�
   assert.doesNotMatch(app, /month-overview-guide|Průměrně .* lidí na den/);
   assert.match(app, /toolbar\.append\(filters\)/);
   assert.match(app, /elements\.shiftsMonth\.replaceChildren\(toolbar, calendar, filterEmpty, peopleCard\)/);
+});
+
+test("synchronizace: příští měsíc, hlídání změn a bez nadpisu Přehled týmu", () => {
+  assert.doesNotMatch(html, /Sestava týmu|overviewHeading|Aktuální sestava podle/);
+  assert.match(app, /const shiftWindowEnd = today =>/);
+  assert.match(app, /eq\("data_changed", true\)/);
+  assert.match(app, /SYNC_WATCH_MS = 15_000/);
+  const fn = readFileSync(new URL("../supabase/functions/sync-google-sheets/index.ts", import.meta.url), "utf8");
+  assert.match(fn, /item\.sheetPeriod <= nextPeriod/);
+  assert.match(fn, /data_changed: dataChanged/);
+  assert.match(fn, /MANUAL_THROTTLE_MS = 15_000/);
+  const script = readFileSync(new URL("../google-apps-script/okamzita-synchronizace.gs", import.meta.url), "utf8");
+  assert.match(script, /onChange\(\)/);
 });
